@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from system_logging import SYSTEM_LOGGER
 
 APP_NAME = "AS400 Quantum Suite"
-APP_VERSION = "5.7.2"
+APP_VERSION = "5.7.3"
 USER_PROFILE = os.environ.get("USERPROFILE") or os.path.expanduser("~")
 DEFAULT_ONEDRIVE_SHAREPOINT_PATH = os.path.join(
     USER_PROFILE,
@@ -265,14 +265,35 @@ def get_all_logs_dirs():
             dirs.append(candidate)
 
     try:
-        year_root = _year_log_root()
-    except OSError:
-        year_root = None
-    if year_root is not None and os.path.isdir(year_root):
-        for child in sorted(os.listdir(year_root)):
-            child_path = os.path.join(year_root, child)
-            if os.path.isdir(child_path):
-                dirs.append(child_path)
+        year_names = sorted(os.listdir(ONEDRIVE_SHAREPOINT_PATH))
+    except OSError as exc:
+        SYSTEM_LOGGER.warning(
+            "Could not list the log archive %s: %s",
+            ONEDRIVE_SHAREPOINT_PATH,
+            exc,
+        )
+        year_names = []
+
+    for year_name in year_names:
+        if not re.fullmatch(r"\d{4}", year_name):
+            continue
+        year_root = os.path.join(ONEDRIVE_SHAREPOINT_PATH, year_name)
+        if not os.path.isdir(year_root):
+            continue
+        dirs.append(year_root)
+        try:
+            month_names = sorted(os.listdir(year_root))
+        except OSError as exc:
+            SYSTEM_LOGGER.warning(
+                "Could not list the log archive year %s: %s",
+                year_root,
+                exc,
+            )
+            continue
+        for month_name in month_names:
+            month_root = os.path.join(year_root, month_name)
+            if os.path.isdir(month_root):
+                dirs.append(month_root)
 
     unique_dirs = []
     seen = set()

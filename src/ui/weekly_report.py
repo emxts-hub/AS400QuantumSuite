@@ -3,7 +3,6 @@ import ipaddress
 import math
 import os
 import re
-import smtplib
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -13,9 +12,15 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from config import get_app_data_dir, get_monthly_logs_dir_for, safe_json_save
+from config import (
+    get_all_logs_dirs,
+    get_app_data_dir,
+    get_monthly_logs_dir_for,
+    safe_json_save,
+)
 from system_logging import SYSTEM_LOGGER
 from ui.setcreds import load_weekly_report_email
+from smtp_transport import smtp_connection
 
 
 _HOURS = tuple(range(24))
@@ -25,6 +30,7 @@ _HEADER_FONT = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
 _TITLE_FONT = Font(name="Segoe UI", size=16, bold=True, color="1F2937")
 _SECTION_FONT = Font(name="Segoe UI", size=12, bold=True, color="1F6FEB")
 _DATA_FONT = Font(name="Segoe UI", size=10, color="1F2937")
+_MONTHLY_FONT = Font(name="Segoe UI", size=10, bold=True, color="9A6700")
 _BOLD_FONT = Font(name="Segoe UI", size=10, bold=True, color="1F2937")
 _THIN_BORDER = Border(
     left=Side(style="thin", color="D0D7DE"),
@@ -155,9 +161,7 @@ def send_weekly_report_email(report_path, week_start, week_end):
             filename=os.path.basename(report_path),
         )
 
-    with smtplib.SMTP(smtp_server, port, timeout=15) as smtp:
-        if use_tls:
-            smtp.starttls()
+    with smtp_connection(smtp_server, port, use_tls, timeout=15) as smtp:
         if username and password:
             smtp.login(username, password)
         smtp.send_message(message)
@@ -288,7 +292,115 @@ def _read_weekly_hourly_data(week_start, week_end):
     hourly_data = defaultdict(lambda: {metric: {} for metric in _METRICS})
     for (server, metric, day_hour), values in measurements.items():
         hourly_data[server][metric][day_hour] = sum(values) / len(values)
+
+    for server, day_hours in _read_monthly_backup_markers(
+        week_start,
+        week_end,
+        hostnames_by_ip,
+    ).items():
+        server_data = hourly_data[server]
+        for day_hour in day_hours:
+            for metric in _METRICS:
+                value = server_data[metric].get(day_hour)
+                if value is None or value == 0:
+                    server_data[metric][day_hour] = "MONTHLY"
+
     return dict(hourly_data)
+
+
+def _read_monthly_backup_markers(week_start, week_end, hostnames_by_ip):
+    marked_hours = defaultdict(set)
+    log_dirs = set(get_all_logs_dirs())
+    for day_offset in range(7):
+        current_date = week_start + timedelta(days=day_offset)
+        month_key = current_date.strftime("%Y-%m")
+        log_dirs.add(get_monthly_logs_dir_for(month_key))
+        month_file = f"monthly_backup_{month_key}.json"
+        day_start = datetime.combine(current_date, datetime.min.time())
+        day_end = day_start + timedelta(days=1)
+
+        for log_dir in log_dirs:
+            path = os.path.join(log_dir, month_file)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as file:
+                    backup_data = json.load(file)
+            except (OSError, json.JSONDecodeError) as exc:
+                SYSTEM_LOGGER.warning(
+                    "Skipping unreadable weekly report monthly backup log %s: %s",
+                    path,
+                    exc,
+                )
+                continue
+
+            if not isinstance(backup_data, dict):
+                SYSTEM_LOGGER.warning(
+                    "Skipping invalid weekly report monthly backup log %s",
+                    path,
+                )
+                continue
+
+            for server_key, records in backup_data.items():
+                if server_key == "_errors":
+                    continue
+                if isinstance(records, dict):
+                    records = [records]
+                if not isinstance(records, list):
+                    continue
+
+                server = _record_server_name({"config_key": server_key})
+                if not server:
+                    mapped_servers = {
+                        hostname
+                        for alias in _record_ip_aliases(
+                            {"config_key": server_key}
+                        )
+                        for hostname in hostnames_by_ip.get(alias, ())
+                    }
+                    if len(mapped_servers) == 1:
+                        server = next(iter(mapped_servers))
+                if not server:
+                    continue
+
+                for record in records:
+                    if not isinstance(record, dict) or not record.get("start_time"):
+                        continue
+                    try:
+                        start = datetime.fromisoformat(
+                            str(record["start_time"]).replace("Z", "+00:00")
+                        )
+                        end_value = record.get("end_time")
+                        end = (
+                            datetime.fromisoformat(
+                                str(end_value).replace("Z", "+00:00")
+                            )
+                            if end_value
+                            else datetime.now(start.tzinfo)
+                        )
+                    except (TypeError, ValueError):
+                        SYSTEM_LOGGER.warning(
+                            "Skipping monthly backup interval with invalid timestamps in %s",
+                            path,
+                        )
+                        continue
+
+                    if start.tzinfo is not None:
+                        start = start.astimezone().replace(tzinfo=None)
+                    if end.tzinfo is not None:
+                        end = end.astimezone().replace(tzinfo=None)
+                    interval_start = max(start, day_start)
+                    interval_end = min(end, day_end)
+                    if interval_end <= interval_start:
+                        continue
+
+                    for hour in _HOURS:
+                        hour_start = day_start + timedelta(hours=hour)
+                        hour_end = hour_start + timedelta(hours=1)
+                        if hour_start < interval_end and hour_end > interval_start:
+                            marked_hours[server].add((current_date, hour))
+
+    return marked_hours
 
 
 def _record_server_name(record):
@@ -404,10 +516,15 @@ def _write_metric_table(
             cell = sheet.cell(row, hour + 3)
             value = hourly_data.get((current_date, hour))
             if value is not None:
-                cell.value = value / 100.0
-                cell.number_format = "0.00%"
+                if value == "MONTHLY":
+                    cell.value = value
+                    cell.font = _MONTHLY_FONT
+                else:
+                    cell.value = value / 100.0
+                    cell.number_format = "0.00%"
             cell.border = _THIN_BORDER
-            cell.font = _DATA_FONT
+            if value != "MONTHLY":
+                cell.font = _DATA_FONT
             cell.alignment = Alignment(horizontal="center")
         summary_cell = sheet.cell(row, 27)
         summary_function = "AVERAGE" if daily_summary == "avg" else "MAX"

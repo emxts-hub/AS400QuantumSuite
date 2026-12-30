@@ -41,7 +41,7 @@ def _merge_backup_records(existing_records, incoming_records):
             **{
                 field: value
                 for field, value in record.items()
-                if value is not None and value != ""
+                if value is not None and value != "" and value != []
             },
         }
     return sorted(
@@ -358,8 +358,11 @@ class BackupManagementWidget(QWidget):
         panel_layout.setContentsMargins(10, 8, 10, 10)
         panel_layout.setSpacing(4 if compact else 8)
 
-        table = QTableWidget(0, 5)
-        table.setHorizontalHeaderLabels(["Job ID / Name", "Start Time", "End Time", "Duration", "Status"])
+        headers = ["Job ID / Name", "Start Time", "End Time", "Duration", "Status"]
+        if backup_type in {"daily", "monthly"}:
+            headers.append("Tape")
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
         table.setAlternatingRowColors(True)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -529,6 +532,11 @@ class BackupManagementWidget(QWidget):
                 self._backup_duration(start_time, end_time),
                 backup_status,
             ]
+            if backup_type in {"daily", "monthly"}:
+                tape_volumes = record.get("tape_volumes", [])
+                if isinstance(tape_volumes, str):
+                    tape_volumes = [tape_volumes] if tape_volumes else []
+                values.append(", ".join(str(volume) for volume in tape_volumes) or "Not reported")
             for column_index, value in enumerate(values):
                 table.setItem(row_index, column_index, QTableWidgetItem(str(value or "")))
         if backup_type is not None:
@@ -695,14 +703,9 @@ class BackupManagementWidget(QWidget):
                 data = self._read_backup_file(path)
                 existing_records = data.get(server_name, [])
 
-                combined = {
-                    (rec.get("job_name"), str(rec.get("start_time"))): rec
-                    for rec in existing_records + month_records
-                }
-                data[server_name] = sorted(
-                    combined.values(),
-                    key=lambda record: str(record.get("start_time", "")),
-                    reverse=True,
+                data[server_name] = _merge_backup_records(
+                    existing_records,
+                    month_records,
                 )
 
                 if not safe_json_save(path, data):

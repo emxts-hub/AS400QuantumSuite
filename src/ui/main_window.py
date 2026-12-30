@@ -93,6 +93,25 @@ OBJECT_STATISTICS_RETRY_MAX_DELAY_MS = 60000
 SYSTEM_LOGGER, SYSTEM_LOG_HANDLER = configure_system_logging()
 
 
+class WeeklyReportSignals(QObject):
+    finished = pyqtSignal(bool, bool)
+
+
+class WeeklyReportRunnable(QRunnable):
+    def __init__(self, callback, signals):
+        super().__init__()
+        self.callback = callback
+        self.signals = signals
+
+    def run(self):
+        try:
+            success, enabled = self.callback()
+        except Exception:
+            SYSTEM_LOGGER.exception("Weekly report worker failed")
+            success, enabled = False, False
+        self.signals.finished.emit(bool(success), bool(enabled))
+
+
 def build_web_app_rows(active_jobs_detail, configured_web_apps=None):
     """Build a summary of configured web apps from their active jobs."""
     jobs = active_jobs_detail or []
@@ -169,7 +188,11 @@ class CredentialCheckThread(QThread):
             return results
 
         deadline = time.monotonic() + timeout_seconds
-        with ThreadPoolExecutor(max_workers=min(len(server_items), 8)) as executor:
+        executor = ThreadPoolExecutor(
+            max_workers=min(len(server_items), 8),
+            thread_name_prefix="CredentialCheck",
+        )
+        try:
             futures = {
                 executor.submit(CredentialCheckThread._validate_single_server, server_name, cfg, username, password): server_name
                 for server_name, cfg in server_items
@@ -184,6 +207,8 @@ class CredentialCheckThread(QThread):
                 except TimeoutError:
                     server_name = futures[future]
                     results[server_name] = {"status": "AUTH_ERROR", "message": f"Credential validation timed out after {timeout_seconds} seconds."}
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
         for server_name, _ in server_items:
             if server_name not in results:
                 results[server_name] = {"status": "AUTH_ERROR", "message": f"Credential validation timed out after {timeout_seconds} seconds."}
@@ -577,6 +602,8 @@ class LparCardWidget(QFrame):
         self.current_cpu = 0.0
         self.current_asp = 0.0
         self.current_jobs = 0
+        self.current_total_jobs_in_system = None
+        self.current_maximum_jobs_in_system = None
         self.current_active_jobs_detail = []
         self.current_object_statistics = []
         self.current_object_statistics_error = ""
@@ -678,10 +705,17 @@ class LparCardWidget(QFrame):
         self.jobs_val_label.setToolTip("View active jobs")
         self.jobs_val_label.setFixedWidth(70)
         self.jobs_val_label.clicked.connect(self.show_active_jobs)
-        
+
+        self.system_jobs_label = QLabel("Jobs in system: —")
+        self.system_jobs_label.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self.system_jobs_label.setToolTip(
+            "Current jobs in the system compared with the configured maximum"
+        )
+
         jobs_layout.addWidget(self.jobs_title_label)
-        jobs_layout.addStretch()
         jobs_layout.addWidget(self.jobs_val_label)
+        jobs_layout.addStretch()
+        jobs_layout.addWidget(self.system_jobs_label)
         self.main_layout.addLayout(jobs_layout)
 
         self.health_label = QLabel("Last success: -- | Retries: 0")
@@ -1210,6 +1244,8 @@ class LparCardWidget(QFrame):
         cpu = float(data.get("cpu", 0.0))
         asp = float(data.get("asp", 0.0))
         jobs = int(data.get("jobs", 0))
+        total_jobs_in_system = data.get("total_jobs_in_system")
+        maximum_jobs_in_system = data.get("maximum_jobs_in_system")
         active_jobs_detail = data.get("active_jobs_detail", [])
         object_statistics = data.get("object_statistics", self.current_object_statistics)
         object_statistics_error = str(
@@ -1233,6 +1269,8 @@ class LparCardWidget(QFrame):
             cpu = last_cpu
             asp = last_asp
             jobs = last_jobs
+            total_jobs_in_system = self.current_total_jobs_in_system
+            maximum_jobs_in_system = self.current_maximum_jobs_in_system
             active_jobs_detail = self.current_active_jobs_detail
             object_statistics = self.current_object_statistics
             object_statistics_error = self.current_object_statistics_error
@@ -1243,6 +1281,10 @@ class LparCardWidget(QFrame):
             storage_pools_loaded = self.current_storage_pools_loaded
             web_app_jobs_detail = self.current_web_app_jobs_detail
         elif status in ("ONLINE", "DEGRADED"):
+            if total_jobs_in_system is None:
+                total_jobs_in_system = self.current_total_jobs_in_system
+            if maximum_jobs_in_system is None:
+                maximum_jobs_in_system = self.current_maximum_jobs_in_system
             if "storage_pools" in data or "pool_threads" in data:
                 storage_pools_loaded = True
             if completed_at:
@@ -1275,6 +1317,8 @@ class LparCardWidget(QFrame):
             cpu,
             asp,
             int(jobs),
+            total_jobs_in_system,
+            maximum_jobs_in_system,
             repr(active_jobs_detail),
             repr(object_statistics),
             object_statistics_error,
@@ -1303,6 +1347,8 @@ class LparCardWidget(QFrame):
         self.current_cpu = cpu
         self.current_asp = asp
         self.current_jobs = jobs
+        self.current_total_jobs_in_system = total_jobs_in_system
+        self.current_maximum_jobs_in_system = maximum_jobs_in_system
         self.current_active_jobs_detail = active_jobs_detail if isinstance(active_jobs_detail, list) else []
         self.current_object_statistics = object_statistics if isinstance(object_statistics, list) else []
         self.current_object_statistics_error = object_statistics_error
@@ -1377,6 +1423,15 @@ class LparCardWidget(QFrame):
         jobs_text = f"{jobs:,}"
         if self.jobs_val_label.text() != jobs_text:
             self.jobs_val_label.setText(jobs_text)
+        if total_jobs_in_system is None or maximum_jobs_in_system is None:
+            system_jobs_text = "Jobs in system: —"
+        else:
+            system_jobs_text = (
+                f"Jobs in system: {total_jobs_in_system:,}/"
+                f"{maximum_jobs_in_system:,}"
+            )
+        if self.system_jobs_label.text() != system_jobs_text:
+            self.system_jobs_label.setText(system_jobs_text)
         if self.active_jobs_dialog is not None:
             self.active_jobs_dialog.update_jobs(self.current_active_jobs_detail)
         if self.cpu_jobs_dialog is not None:
@@ -1617,7 +1672,7 @@ def resource_path(relative_path):
 PING_TARGET_IP = worker.VPN_PING_TARGET_IP
 GATEWAY_PING_INTERVAL_MS = 5000
 GATEWAY_PING_MAX_AGE_SECONDS = 10
-GATEWAY_PING_MAX_ATTEMPTS = 3
+GATEWAY_PING_MAX_ATTEMPTS = 10
 _ACTIVE_GATEWAY_PING_RUNNABLES = set()
 
 
@@ -1843,6 +1898,127 @@ class IBMiDashboard(QMainWindow):
         self.init_live_monitor_ui()
         self.content_stack.addWidget(self.live_monitor_widget)
 
+        self.log_viewer_widget = None
+        self.logs_analytics_widget = None
+        self.monthly_report_widget = None
+        self._logs_placeholder = QWidget()
+        self.content_stack.addWidget(self._logs_placeholder)
+
+        self.settings_widget = None
+        self._settings_placeholder = QWidget()
+        self.content_stack.addWidget(self._settings_placeholder)
+
+        self.backup_management_widget = None
+        self._backup_placeholder = QWidget()
+        self.content_stack.addWidget(self._backup_placeholder)
+
+        SYSTEM_LOGGER.info(
+            "Dashboard ready with %d configured LPAR(s)",
+            len(self.active_server_configs),
+        )
+
+        self.content_stack.setMinimumSize(0, 0)
+        self.content_stack.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
+        )
+        self.central_layout.addWidget(self.sidebar)
+        self.central_layout.addWidget(self.content_stack)
+        self.set_current_page("monitor")
+        self.sidebar_collapsed = True
+        self._apply_sidebar_state()
+
+        self.apply_theme_state()
+
+        self._weekly_report_timer = QTimer(self)
+        self._weekly_report_timer.setSingleShot(True)
+        self._weekly_report_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._weekly_report_timer.timeout.connect(
+            self._check_weekly_report_and_reschedule
+        )
+        self._weekly_report_retry_timer = QTimer(self)
+        self._weekly_report_retry_timer.setInterval(60 * 60 * 1000)
+        self._weekly_report_retry_timer.timeout.connect(
+            self._run_weekly_report_check
+        )
+        self._weekly_report_worker_running = False
+        self._schedule_next_weekly_report()
+        QTimer.singleShot(0, self._run_weekly_report_check)
+
+    def _schedule_next_weekly_report(self):
+        self._weekly_report_timer.start(
+            milliseconds_until_next_saturday_midnight()
+        )
+
+    def _check_weekly_report_and_reschedule(self):
+        self._run_weekly_report_check()
+        self._schedule_next_weekly_report()
+
+    def _run_weekly_report_check(self):
+        if self._weekly_report_worker_running:
+            return
+        self._weekly_report_worker_running = True
+        signals = WeeklyReportSignals()
+        signals.finished.connect(self._on_weekly_report_finished)
+        runnable = WeeklyReportRunnable(
+            self._run_weekly_report_worker,
+            signals,
+        )
+        self._weekly_report_signals = signals
+        self._weekly_report_runnable = runnable
+        self.thread_pool.start(runnable)
+
+    def _run_weekly_report_worker(self):
+        enabled = load_weekly_report_email().get("enabled", False)
+        return self._maybe_export_weekly_report(enabled=enabled), enabled
+
+    def _on_weekly_report_finished(self, success, enabled):
+        self._weekly_report_worker_running = False
+        if success:
+            self._weekly_report_retry_timer.stop()
+        elif enabled:
+            self._weekly_report_retry_timer.start()
+        self._weekly_report_signals = None
+        self._weekly_report_runnable = None
+
+    def _current_nav_key(self):
+        current_widget = self.content_stack.currentWidget()
+        widget_map = {
+            "monitor": self.live_monitor_widget,
+            "log_viewer": self.logs_analytics_widget or self._logs_placeholder,
+            "backup_management": self.backup_management_widget or self._backup_placeholder,
+            "settings": self.settings_widget or self._settings_placeholder,
+        }
+        for key, widget in widget_map.items():
+            if widget is current_widget:
+                return key
+        return "monitor"
+
+    @staticmethod
+    def _create_page_header(parent, title_text):
+        header = QFrame(parent)
+        header.setObjectName("pageHeader")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(32, 14, 32, 14)
+        title = QLabel(title_text, header)
+        title.setObjectName("pageHeaderTitle")
+        title.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
+        header_layout.addWidget(title)
+        header_layout.addStretch()
+        return header, title
+
+    def _replace_placeholder(self, placeholder, page):
+        index = self.content_stack.indexOf(placeholder)
+        if index < 0:
+            raise RuntimeError("Lazy page placeholder is not in the content stack.")
+        self.content_stack.removeWidget(placeholder)
+        self.content_stack.insertWidget(index, page)
+        placeholder.deleteLater()
+
+    def _ensure_logs_page(self):
+        if self.logs_analytics_widget is not None:
+            return
+
         self.log_viewer_widget = LogViewerWidget()
         self.log_viewer_widget.set_theme(self.is_dark_theme)
         self.logs_analytics_widget = QWidget()
@@ -1867,31 +2043,6 @@ class IBMiDashboard(QMainWindow):
             "System Logs",
         )
         logs_analytics_layout.addWidget(self.logs_analytics_tabs)
-        self.content_stack.addWidget(self.logs_analytics_widget)
-
-        self.settings_widget = QWidget()
-        self._init_settings_page()
-        self._system_log_record_id = 0
-        self._system_log_timer = QTimer(self)
-        self._system_log_timer.setInterval(250)
-        self._system_log_timer.timeout.connect(self._drain_system_log)
-        self._drain_system_log()
-        self._system_log_timer.start()
-        SYSTEM_LOGGER.info(
-            "Dashboard ready with %d configured LPAR(s)",
-            len(self.active_server_configs),
-        )
-        self._settings_saved_snapshot = self._capture_settings_snapshot()
-        self._update_settings_save_state()
-        self.content_stack.addWidget(self.settings_widget)
-
-        self.backup_management_widget = BackupManagementWidget(
-            self.active_server_configs,
-            self._backup_credentials,
-            lambda: self.credentials_validated,
-            self._set_backup_status,
-        )
-        self.content_stack.addWidget(self.backup_management_widget)
 
         self.monthly_report_widget = MonthlyReportWidget()
         self.log_viewer_widget.monthly_report_widget = self.monthly_report_widget
@@ -1906,96 +2057,53 @@ class IBMiDashboard(QMainWindow):
         self.logs_analytics_tabs.currentChanged.connect(
             self._refresh_analytics_tab_icons
         )
-        self._refresh_analytics_tab_icons()
 
-        self.content_stack.setMinimumSize(0, 0)
-        self.content_stack.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Expanding,
+        self._replace_placeholder(
+            self._logs_placeholder,
+            self.logs_analytics_widget,
         )
-        self.central_layout.addWidget(self.sidebar)
-        self.central_layout.addWidget(self.content_stack)
-        self.set_current_page("monitor")
-        self.sidebar_collapsed = True
-        self._apply_sidebar_state()
-
+        self._logs_placeholder = None
+        self._refresh_analytics_tab_icons()
         self.apply_theme_state()
 
-        self._create_startup_loading_overlay()
-        self._weekly_report_timer = QTimer(self)
-        self._weekly_report_timer.setSingleShot(True)
-        self._weekly_report_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._weekly_report_timer.timeout.connect(
-            self._check_weekly_report_and_reschedule
+    def _ensure_settings_page(self):
+        if self.settings_widget is not None:
+            return
+
+        self.settings_widget = QWidget()
+        self._init_settings_page()
+        self._system_log_record_id = 0
+        self._system_log_timer = QTimer(self)
+        self._system_log_timer.setInterval(250)
+        self._system_log_timer.timeout.connect(self._drain_system_log)
+        self._drain_system_log()
+        self._system_log_timer.start()
+        self._settings_saved_snapshot = self._capture_settings_snapshot()
+        self._update_settings_save_state()
+
+        self._replace_placeholder(
+            self._settings_placeholder,
+            self.settings_widget,
         )
-        self._weekly_report_retry_timer = QTimer(self)
-        self._weekly_report_retry_timer.setInterval(60 * 60 * 1000)
-        self._weekly_report_retry_timer.timeout.connect(
-            self._run_weekly_report_check
+        self._settings_placeholder = None
+        self.apply_theme_state()
+
+    def _ensure_backup_page(self):
+        if self.backup_management_widget is not None:
+            return
+
+        self.backup_management_widget = BackupManagementWidget(
+            self.active_server_configs,
+            self._backup_credentials,
+            lambda: self.credentials_validated,
+            self._set_backup_status,
         )
-        self._schedule_next_weekly_report()
-        QTimer.singleShot(0, self._run_weekly_report_check)
-
-    def _schedule_next_weekly_report(self):
-        self._weekly_report_timer.start(
-            milliseconds_until_next_saturday_midnight()
+        self._replace_placeholder(
+            self._backup_placeholder,
+            self.backup_management_widget,
         )
-
-    def _check_weekly_report_and_reschedule(self):
-        self._run_weekly_report_check()
-        self._schedule_next_weekly_report()
-
-    def _run_weekly_report_check(self):
-        if self._maybe_export_weekly_report():
-            self._weekly_report_retry_timer.stop()
-        elif load_weekly_report_email().get("enabled", False):
-            self._weekly_report_retry_timer.start()
-
-    def _create_startup_loading_overlay(self):
-        self.startup_loading_overlay = QFrame(self)
-        self.startup_loading_overlay.setStyleSheet(
-            "QFrame { background-color: rgba(246, 248, 250, 245); }"
-            "QLabel { color: #1f2937; background-color: #ffffff; "
-            "border: 1px solid #d0d7de; border-radius: 10px; "
-            "padding: 28px 56px; font-size: 18px; font-weight: bold; }"
-        )
-        overlay_layout = QVBoxLayout(self.startup_loading_overlay)
-        overlay_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        overlay_layout.setContentsMargins(0, 0, 0, 0)
-        loading_label = QLabel("Preparing startup logs...\nPlease wait.")
-        loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        loading_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        overlay_layout.addWidget(loading_label)
-        self.central_widget.setEnabled(False)
-        self.startup_loading_overlay.setGeometry(self.rect())
-        self.startup_loading_overlay.raise_()
-        self.startup_loading_overlay.show()
-
-    def _current_nav_key(self):
-        current_widget = self.content_stack.currentWidget()
-        widget_map = {
-            "monitor": self.live_monitor_widget,
-            "log_viewer": self.logs_analytics_widget,
-            "backup_management": self.backup_management_widget,
-            "settings": self.settings_widget,
-        }
-        for key, widget in widget_map.items():
-            if widget is current_widget:
-                return key
-        return "monitor"
-
-    @staticmethod
-    def _create_page_header(parent, title_text):
-        header = QFrame(parent)
-        header.setObjectName("pageHeader")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(32, 14, 32, 14)
-        title = QLabel(title_text, header)
-        title.setObjectName("pageHeaderTitle")
-        title.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-        header_layout.addWidget(title)
-        header_layout.addStretch()
-        return header, title
+        self._backup_placeholder = None
+        self.apply_theme_state()
 
     def set_current_page(self, page_key):
         mapping = {
@@ -2007,6 +2115,12 @@ class IBMiDashboard(QMainWindow):
         if page_key != "settings" and self._current_nav_key() == "settings":
             if not self._confirm_leave_settings():
                 return
+        if page_key == "log_viewer":
+            self._ensure_logs_page()
+        elif page_key == "settings":
+            self._ensure_settings_page()
+        elif page_key == "backup_management":
+            self._ensure_backup_page()
         if page_key in mapping:
             self.content_stack.setCurrentIndex(mapping[page_key])
             for key, button in self.nav_buttons.items():
@@ -3751,6 +3865,7 @@ class IBMiDashboard(QMainWindow):
         self.active_server_configs.clear()
         self.active_server_configs.update(new_configs)
         self.refresh_interval_ms = refresh_interval_ms
+        self._ensure_backup_page()
         self.backup_management_widget.server_configs = self.active_server_configs
         SERVER_CONFIGS.clear(); SERVER_CONFIGS.update(new_configs)
         EXPECTED_SUBSYSTEMS.clear(); EXPECTED_SUBSYSTEMS.update(new_subsystems)
@@ -3765,8 +3880,10 @@ class IBMiDashboard(QMainWindow):
         QTimer.singleShot(0, self._run_weekly_report_check)
         show_information_dialog(self, "Settings Applied", "Settings were saved and applied successfully.")
 
-    def _maybe_export_weekly_report(self):
-        if not load_weekly_report_email().get("enabled", False):
+    def _maybe_export_weekly_report(self, enabled=None):
+        if enabled is None:
+            enabled = load_weekly_report_email().get("enabled", False)
+        if not enabled:
             return True
 
         try:
@@ -3857,6 +3974,7 @@ class IBMiDashboard(QMainWindow):
                 )
 
     def validate_login_credentials(self):
+        self._ensure_settings_page()
         username = self.user_input.text().strip()
         password = self.pass_input.text().strip()
 
@@ -3922,6 +4040,7 @@ class IBMiDashboard(QMainWindow):
             self._credential_check_countdown_timer = None
 
     def validate_login_credentials_async(self):
+        self._ensure_settings_page()
         self.toggle_btn.setEnabled(False)
         self.toggle_btn.setText("Checking...")
         self.status_label.setText("Status: Checking credentials...")
@@ -4026,7 +4145,7 @@ class IBMiDashboard(QMainWindow):
                 )
             else:
                 worker.start_daily_excel_sync()
-        if self.credentials_validated:
+        if self.credentials_validated and self.backup_management_widget is not None:
             self.backup_management_widget.start_hourly_refresh()
 
     def _show_sync_loading(self, message="Syncing data..."):
@@ -4046,7 +4165,10 @@ class IBMiDashboard(QMainWindow):
             self._log_history_refresh_timer.start()
 
     def _refresh_log_history_after_results(self):
-        if self.content_stack.currentWidget() is not self.logs_analytics_widget:
+        if (
+            self.log_viewer_widget is None
+            or self.content_stack.currentWidget() is not self.logs_analytics_widget
+        ):
             return
         live_server_names = {
             str(data.get("server") or key): {}
@@ -4058,15 +4180,8 @@ class IBMiDashboard(QMainWindow):
                 silent=True,
             )
 
-    def _finish_startup_loading(self):
-        if hasattr(self, "startup_loading_overlay"):
-            self.startup_loading_overlay.hide()
-            self.central_widget.setEnabled(True)
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "startup_loading_overlay"):
-            self.startup_loading_overlay.setGeometry(self.rect())
         if hasattr(self, "cards_scroll_area"):
             QTimer.singleShot(0, self.filter_and_sort_cards)
 
@@ -4075,12 +4190,17 @@ class IBMiDashboard(QMainWindow):
         page_header_surface = "#202225" if self.is_dark_theme else "#ffffff"
         page_header_text = "#e1e3e6" if self.is_dark_theme else "#1f2328"
         page_header_border = "#34383d" if self.is_dark_theme else "#d0d7de"
-        for page in (
-            self.live_monitor_widget,
-            self.logs_analytics_widget,
-            self.backup_management_widget,
-            self.settings_widget,
-        ):
+        pages = [self.live_monitor_widget]
+        pages.extend(
+            page
+            for page in (
+                self.logs_analytics_widget,
+                self.backup_management_widget,
+                self.settings_widget,
+            )
+            if page is not None
+        )
+        for page in pages:
             page.setStyleSheet(f"""
                 QWidget {{
                     background-color: {page_background};
@@ -4141,9 +4261,9 @@ class IBMiDashboard(QMainWindow):
             self.cards_title.setStyleSheet(f"color: {title_color}; background-color: transparent;")
         self.global_alerts.set_theme(self.is_dark_theme)
         self.refresh_widget.set_theme(self.is_dark_theme)
-        if hasattr(self, "log_viewer_widget"):
+        if getattr(self, "log_viewer_widget", None) is not None:
             self.log_viewer_widget.set_theme(self.is_dark_theme)
-        if hasattr(self, 'monthly_report_widget'):
+        if getattr(self, "monthly_report_widget", None) is not None:
             self.monthly_report_widget.set_theme(self.is_dark_theme)
         if hasattr(self, "theme_btn"):
             self.theme_btn.setText("☀ Light Theme" if self.is_dark_theme else "🌙 Dark Theme")
@@ -4850,7 +4970,8 @@ class IBMiDashboard(QMainWindow):
             SERVER_CONFIGS.update(self.active_server_configs)
 
             self.rebuild_server_cards()
-            self.log_viewer_widget.load_log_history()
+            if self.log_viewer_widget is not None:
+                self.log_viewer_widget.load_log_history()
 
     def show_cards_sequentially(self):
         for index, card in enumerate(self.card_widgets.values()):
@@ -5355,6 +5476,9 @@ class IBMiDashboard(QMainWindow):
         if not self.is_monitoring:
             return
 
+        self._ensure_settings_page()
+        self._ensure_logs_page()
+
         if self.auto_refresh_paused and not force:
             return
 
@@ -5373,6 +5497,7 @@ class IBMiDashboard(QMainWindow):
         self._show_sync_loading("Starting independent server refreshes...")
         self.last_refresh_started_at = time.monotonic()
 
+        self._ensure_settings_page()
         username = self.user_input.text().strip()
         password = self.pass_input.text().strip()
 

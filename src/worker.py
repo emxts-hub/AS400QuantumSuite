@@ -8,11 +8,11 @@ import threading
 import time
 import uuid
 import subprocess
-import smtplib
 import queue
 import socket
 import ctypes
 import ipaddress
+from calendar import monthrange
 from ctypes import wintypes
 from datetime import datetime, timedelta
 from email.message import EmailMessage
@@ -32,6 +32,7 @@ from config import (
     EXPECTED_WEB_APPS,
 )
 from ui.setcreds import load_email_alerts
+from smtp_transport import smtp_connection
 from excel_store import (
     push_daily_metrics_to_excel,
     push_metrics_to_excel,
@@ -79,6 +80,66 @@ _TEMPORARY_STORAGE_JOBS_QUERY_TIMEOUT_SECONDS = 120
 _OBJECT_STATISTICS_CACHE_LOCK = threading.Lock()
 _OBJECT_STATISTICS_CACHE = {}
 _OBJECT_STATISTICS_KEY_LOCKS = {}
+
+
+def _backup_timestamp(value):
+    if isinstance(value, datetime):
+        parsed = value
+    elif value:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+
+
+def _attach_brms_tape_volumes(cursor, records):
+    record_windows = []
+    for record in records:
+        record["tape_volumes"] = []
+        start_time = _backup_timestamp(record.get("start_time"))
+        if start_time is None:
+            continue
+        end_time = _backup_timestamp(record.get("end_time")) or datetime.now()
+        if end_time >= start_time:
+            record_windows.append((record, start_time, end_time))
+
+    if not record_windows:
+        return
+
+    cursor.execute(
+        """
+        SELECT MESSAGE_TIMESTAMP, MESSAGE_TEXT
+        FROM QUSRBRM.BRMS_LOG_INFO
+        WHERE MESSAGE_TIMESTAMP >= ?
+          AND MESSAGE_TIMESTAMP <= ?
+          AND UPPER(MESSAGE_TEXT) LIKE '%VOLUME %'
+        ORDER BY MESSAGE_TIMESTAMP
+        """,
+        (
+            min(start_time for _, start_time, _ in record_windows),
+            max(end_time for _, _, end_time in record_windows),
+        ),
+    )
+    tape_pattern = re.compile(r"\bvolume\s+([A-Z0-9_$#@-]+)", re.IGNORECASE)
+    for log_timestamp, message_text in cursor.fetchall():
+        event_time = _backup_timestamp(log_timestamp)
+        if event_time is None or not message_text:
+            continue
+        matching_records = [
+            record
+            for record, start_time, end_time in record_windows
+            if start_time <= event_time <= end_time
+        ]
+        if len(matching_records) != 1:
+            continue
+        record = matching_records[0]
+        for volume in tape_pattern.findall(str(message_text)):
+            normalized_volume = volume.upper()
+            if normalized_volume not in record["tape_volumes"]:
+                record["tape_volumes"].append(normalized_volume)
 
 
 class DailyBackupFetchThread(QThread):
@@ -211,6 +272,14 @@ class DailyBackupFetchThread(QThread):
             if not records and primary_error is not None:
                 raise primary_error
 
+            try:
+                _attach_brms_tape_volumes(cursor, records)
+            except Exception as exc:
+                self.error.emit(
+                    self.server_name,
+                    f"Could not retrieve BRMS tape usage: {exc}",
+                )
+
             self.data_ready.emit(self.server_name, records)
         except Exception as exc:
             self.error.emit(self.server_name, str(exc))
@@ -329,6 +398,14 @@ class MonthlyBackupFetchThread(QThread):
                     records.append(latest_record)
                 else:
                     records[existing_index]["end_time"] = latest_record["end_time"]
+
+            try:
+                _attach_brms_tape_volumes(cursor, records)
+            except Exception as exc:
+                self.error.emit(
+                    self.server_name,
+                    f"Could not retrieve BRMS tape usage: {exc}",
+                )
 
             self.data_ready.emit(self.server_name, records)
         except Exception as exc:
@@ -590,18 +667,18 @@ def _fetch_top_temporary_storage_jobs(cursor):
     cursor.execute(
         """
         SELECT
-            J.JOB_NAME,
-            J.AUTHORIZATION_NAME AS USER_NAME,
-            J.TEMPORARY_STORAGE AS TEMP_STORAGE_MB,
-            COALESCE(DECIMAL(J.TEMPORARY_STORAGE / 1024.0, 10, 2), 0.00) AS TEMP_STORAGE_GB,
-            VARCHAR(COALESCE(DECIMAL((FLOAT(J.TEMPORARY_STORAGE) / A.TOTAL_CAPACITY) * 100, 7, 4), 0.0000)) || '%' AS PCT_OF_ASP
-        FROM TABLE(QSYS2.ACTIVE_JOB_INFO()) J
+            X.JOB_NAME,
+            X.AUTHORIZATION_NAME AS USER_NAME,
+            X.PEAK_TEMPORARY_STORAGE AS PEAK_STORAGE_MB,
+            COALESCE(DECIMAL(X.PEAK_TEMPORARY_STORAGE / 1024.0, 10, 2), 0.00) AS PEAK_STORAGE_GB,
+            VARCHAR(COALESCE(DECIMAL((FLOAT(X.PEAK_TEMPORARY_STORAGE) / A.TOTAL_CAPACITY) * 100, 7, 4), 0.0000)) || '%' AS PCT_OF_ASP
+        FROM TABLE(QSYS2.ACTIVE_JOB_INFO(DETAILED_INFO => 'ALL')) X
         CROSS JOIN (
             SELECT TOTAL_CAPACITY
             FROM QSYS2.ASP_INFO
             WHERE ASP_NUMBER = 1
         ) A
-        ORDER BY J.TEMPORARY_STORAGE DESC
+        ORDER BY X.PEAK_TEMPORARY_STORAGE DESC
         FETCH FIRST 20 ROWS ONLY
         WITH UR
         """
@@ -610,8 +687,8 @@ def _fetch_top_temporary_storage_jobs(cursor):
         {
             "job_name": str(row[0]).strip() if row[0] is not None else "",
             "user_name": str(row[1]).strip() if row[1] is not None else "",
-            "temp_storage_mb": row[2] if row[2] is not None else 0,
-            "temp_storage_gb": float(row[3]) if row[3] is not None else 0.0,
+            "peak_storage_mb": row[2] if row[2] is not None else 0,
+            "peak_storage_gb": float(row[3]) if row[3] is not None else 0.0,
             "pct_of_asp": str(row[4]).strip() if row[4] is not None else "0.0000%",
         }
         for row in cursor.fetchall()
@@ -1178,9 +1255,7 @@ def send_asp_alert(server_name, asp_value, threshold_percent, severity="WARNING"
         msg.set_content(text_body)
         msg.add_alternative(html_body, subtype="html")
 
-        with smtplib.SMTP(smtp_server, port, timeout=15) as smtp:
-            if use_tls:
-                smtp.starttls()
+        with smtp_connection(smtp_server, port, use_tls, timeout=15) as smtp:
             if username and password:
                 smtp.login(username, password)
             smtp.send_message(msg)
@@ -1221,9 +1296,7 @@ def send_server_status_alert(server_name, status, error=""):
             f"This notification was generated automatically by the IBM i dashboard."
         )
 
-        with smtplib.SMTP(smtp_server, port, timeout=15) as smtp:
-            if use_tls:
-                smtp.starttls()
+        with smtp_connection(smtp_server, port, use_tls, timeout=15) as smtp:
             if username and password:
                 smtp.login(username, password)
             smtp.send_message(msg)
@@ -2303,14 +2376,77 @@ def _save_pending_excel_sync_days(days):
         return False
 
 
-def _sync_scheduled_excel_days():
+def _find_logged_excel_sync_days(today, earliest_day=None, latest_day=None):
+    logged_days = set()
+    earliest_day = earliest_day or today - timedelta(days=7)
+    latest_day = latest_day or today
+    for logs_dir in get_all_logs_dirs():
+        try:
+            file_names = os.listdir(logs_dir)
+        except OSError as exc:
+            SYSTEM_LOGGER.warning(
+                "Could not inspect log directory for Excel catch-up %s: %s",
+                logs_dir,
+                exc,
+            )
+            continue
+
+        for file_name in file_names:
+            if not file_name.startswith("lpar_history_") or not file_name.endswith(".json"):
+                continue
+            date_key = file_name[len("lpar_history_"):-len(".json")]
+            if not os.path.isfile(os.path.join(logs_dir, file_name)):
+                continue
+            try:
+                logged_day = datetime.strptime(date_key, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if (
+                logged_day.strftime("%Y-%m-%d") == date_key
+                and earliest_day <= logged_day < latest_day
+            ):
+                logged_days.add(date_key)
+    return logged_days
+
+
+def _find_final_month_excel_sync_days(today):
+    if today.day == 1:
+        final_month_end = today - timedelta(days=1)
+        first_day = final_month_end.replace(day=1)
+        latest_day = today
+    elif today.day == monthrange(today.year, today.month)[1]:
+        first_day = today.replace(day=1)
+        latest_day = today
+    else:
+        return set()
+
+    return _find_logged_excel_sync_days(
+        today,
+        earliest_day=first_day,
+        latest_day=latest_day,
+    )
+
+
+def _sync_scheduled_excel_days(include_recent_history=True):
     pending_days = _load_pending_excel_sync_days()
     if pending_days is None:
         return
     _LOG_QUEUE.join()
-    pending_days.add(
-        (datetime.now().date() - timedelta(days=1)).strftime("%Y-%m-%d")
-    )
+    today = datetime.now().date()
+    earliest_day = today - timedelta(days=7)
+    recent_pending_days = {
+        day_key
+        for day_key in pending_days
+        if earliest_day <= datetime.strptime(day_key, "%Y-%m-%d").date() < today
+    }
+    if recent_pending_days != pending_days:
+        if not _save_pending_excel_sync_days(recent_pending_days):
+            SYSTEM_LOGGER.error("Could not remove out-of-window dates from the Excel catch-up queue")
+    pending_days = recent_pending_days
+    if include_recent_history:
+        pending_days.update(_find_logged_excel_sync_days(today))
+    pending_days.update(_find_final_month_excel_sync_days(today))
+    pending_days.add((today - timedelta(days=1)).strftime("%Y-%m-%d"))
     for day_key in sorted(pending_days):
         _sync_daily_excel_logs(datetime.strptime(day_key, "%Y-%m-%d").date())
 
@@ -2336,7 +2472,7 @@ def _daily_excel_sync_scheduler(startup_signals=None):
         )
         time.sleep(max(1.0, (next_midnight - now).total_seconds()))
         try:
-            _sync_scheduled_excel_days()
+            _sync_scheduled_excel_days(include_recent_history=False)
         except Exception:
             SYSTEM_LOGGER.exception("Midnight Excel catch-up failed")
 
@@ -2590,6 +2726,8 @@ class SingleLparRunnable(QRunnable):
                 pass
 
             active_jobs = 0
+            total_jobs_in_system = None
+            maximum_jobs_in_system = None
             active_jobs_detail = []
             asp_used = 0.0
             cpu_util = 0.0
@@ -2619,6 +2757,29 @@ class SingleLparRunnable(QRunnable):
                         cpu_util = float(combined_row[2])
             except Exception as e:
                 metric_errors.append(f"jobs/ASP/CPU: {e}")
+
+            try:
+                cursor.execute(
+                    """
+                    SELECT
+                      TOTAL_JOBS_IN_SYSTEM,
+                      MAXIMUM_JOBS_IN_SYSTEM
+                    FROM QSYS2.SYSTEM_STATUS_INFO
+                    """
+                )
+                system_jobs_row = cursor.fetchone()
+                if system_jobs_row is not None:
+                    if system_jobs_row[0] is not None:
+                        total_jobs_in_system = int(system_jobs_row[0])
+                    if system_jobs_row[1] is not None:
+                        maximum_jobs_in_system = int(system_jobs_row[1])
+            except Exception as e:
+                metric_errors.append(f"system job utilization: {e}")
+                SYSTEM_LOGGER.warning(
+                    "Could not retrieve system job utilization for LPAR %s: %s",
+                    self.server,
+                    e,
+                )
 
             try:
                 cursor.execute(
@@ -2782,6 +2943,8 @@ class SingleLparRunnable(QRunnable):
                 "cpu": cpu_util,
                 "asp": asp_used,
                 "jobs": active_jobs,
+                "total_jobs_in_system": total_jobs_in_system,
+                "maximum_jobs_in_system": maximum_jobs_in_system,
                 "active_jobs_detail": active_jobs_detail,
                 "web_app_jobs_detail": web_app_jobs_detail,
                 "subsystems": active_subsystems,
@@ -2806,6 +2969,8 @@ class SingleLparRunnable(QRunnable):
                     "cpu": 0.0,
                     "asp": 0.0,
                     "jobs": 0,
+                    "total_jobs_in_system": None,
+                    "maximum_jobs_in_system": None,
                     "active_jobs_detail": [],
                     "web_app_jobs_detail": {},
                     "subsystems": [],
@@ -2821,6 +2986,8 @@ class SingleLparRunnable(QRunnable):
                     "cpu": 0.0,
                     "asp": 0.0,
                     "jobs": 0,
+                    "total_jobs_in_system": None,
+                    "maximum_jobs_in_system": None,
                     "active_jobs_detail": [],
                     "web_app_jobs_detail": {},
                     "subsystems": [],

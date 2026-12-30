@@ -3,7 +3,6 @@ import ast
 import re
 import sys
 import os
-import smtplib
 import webbrowser
 from functools import partial
 from math import atan2, degrees, hypot
@@ -21,6 +20,7 @@ from PyQt6.QtWidgets import (
     QSizeGrip, QFileDialog, QStyle,
 )
 import config
+from smtp_transport import smtp_connection
 from config import (
     SERVER_CONFIGS,
     EXPECTED_SUBSYSTEMS,
@@ -1177,7 +1177,7 @@ class ObjectStatisticsDialog(FramelessDialog):
         pool_charts_layout.addWidget(self.pool_threads_chart, stretch=1)
         layout.addLayout(pool_charts_layout, stretch=1)
         self.temp_storage_title = QLabel(
-            "Top 20 Jobs by Temporary Storage (refreshes with live cards)"
+            "Top 20 Jobs by Peak Temporary Storage (refreshes with live cards)"
         )
         self.temp_storage_title.setObjectName("dialogSectionTitle")
         self.temp_storage_status_label = QLabel()
@@ -1185,7 +1185,7 @@ class ObjectStatisticsDialog(FramelessDialog):
         self.temp_storage_table = QTableWidget()
         self.temp_storage_table.setColumnCount(5)
         self.temp_storage_table.setHorizontalHeaderLabels([
-            "JOB_NAME", "USER_NAME", "TEMP_STORAGE_MB", "TEMP_STORAGE_GB", "PCT_OF_ASP"
+            "JOB_NAME", "USER_NAME", "PEAK_STORAGE_MB", "PEAK_STORAGE_GB", "PCT_OF_ASP"
         ])
         self.temp_storage_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.temp_storage_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1328,8 +1328,8 @@ class ObjectStatisticsDialog(FramelessDialog):
             values = (
                 job.get("job_name", ""),
                 job.get("user_name", ""),
-                job.get("temp_storage_mb", 0),
-                job.get("temp_storage_gb", 0.0),
+                job.get("peak_storage_mb", 0),
+                job.get("peak_storage_gb", 0.0),
                 job.get("pct_of_asp", ""),
             )
             for column_index, value in enumerate(values):
@@ -1580,22 +1580,16 @@ class TestEmailThread(QThread):
         try:
             msg = LparSettingsDialog._build_test_message(self.from_address, self.to_addresses)
 
-            if self.use_tls:
-                smtp = smtplib.SMTP(self.smtp_server, self.port, timeout=15)
-                smtp.starttls()
-            else:
-                smtp = smtplib.SMTP(self.smtp_server, self.port, timeout=15)
-
-            try:
+            with smtp_connection(
+                self.smtp_server,
+                self.port,
+                self.use_tls,
+                timeout=15,
+            ) as smtp:
                 if self.username and self.password:
                     smtp.login(self.username, self.password)
                 smtp.send_message(msg)
                 self.result_ready.emit(True, "Test email sent successfully.")
-            finally:
-                try:
-                    smtp.quit()
-                except Exception:
-                    pass
         except Exception as exc:
             self.result_ready.emit(False, f"Sending test email failed: {str(exc)}")
 

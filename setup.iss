@@ -1,5 +1,5 @@
 #define AppName "AS400 Quantum Suite"
-#define AppVersion "5.7.2"
+#define AppVersion "5.7.3"
 #define AppPublisher "emxts-hub"
 #define AppExeName "AS400QuantumSuite.exe"
 #define AppBundleName "AS400QuantumSuite"

@@ -1,0 +1,13 @@
+{
+  "title": "What's New",
+  "notes": [
+    "Fixed the top ASP-consuming jobs display in ASP Status.",
+    "Increased reconnect attempts from 3 to 10.",
+    "Added tape tracking to daily and monthly backup management.",
+    "Added tracking of max jobs in system.",
+    "Added final back tracking in logs (ASP/CPU) last day of month.",
+    "Login checks now run in the background so the app stays responsive.",
+    "Credential checks have a hard timeout to prevent permanent loading states.",
+    "Weekly report work now runs separately from the interface."
+  ]
+}
