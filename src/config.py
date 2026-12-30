@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from system_logging import SYSTEM_LOGGER
 
 APP_NAME = "AS400 Quantum Suite"
-APP_VERSION = "5.7.3"
+APP_VERSION = "5.7.4"
 USER_PROFILE = os.environ.get("USERPROFILE") or os.path.expanduser("~")
 DEFAULT_ONEDRIVE_SHAREPOINT_PATH = os.path.join(
     USER_PROFILE,
@@ -19,7 +19,7 @@ DEFAULT_ONEDRIVE_SHAREPOINT_PATH = os.path.join(
 )
 ONEDRIVE_SHAREPOINT_PATH = DEFAULT_ONEDRIVE_SHAREPOINT_PATH
 
-HARD_EXPIRATION_DATE = datetime(2026, 12, 31, tzinfo=timezone.utc)
+HARD_EXPIRATION_DATE = datetime(2027, 6, 30, tzinfo=timezone.utc)
 _expiration_env = os.getenv("APP_HARD_EXPIRATION_DATE")
 if _expiration_env:
     try:
